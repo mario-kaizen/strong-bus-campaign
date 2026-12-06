@@ -4,6 +4,8 @@
 import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { timingSafeEqual } from 'node:crypto';
+import { countView, countLead, statsPage, snapshot } from './stats.mjs';
 
 const ROOT = path.resolve(process.env.STATIC_ROOT || './public');
 const PORT = Number(process.env.PORT || 80);
@@ -66,8 +68,8 @@ async function handleLead(req, res) {
   if (body.company) { log('lead_honeypot'); return send(res, 200, { ok: true }); }
   const lead = validate(body);
   if (!lead) return send(res, 400, { ok: false });
-  try { const id = await saveLead(lead); log('lead_saved', { studio: lead.studio, contactId: id }); send(res, 200, { ok: true }); }
-  catch (e) { log('lead_failed', { studio: lead.studio, error: String(e.message || e).slice(0, 300) }); send(res, 502, { ok: false }); }
+  try { const id = await saveLead(lead); log('lead_saved', { studio: lead.studio, contactId: id }); countLead(lead.studio, true); send(res, 200, { ok: true }); }
+  catch (e) { log('lead_failed', { studio: lead.studio, error: String(e.message || e).slice(0, 300) }); countLead(lead.studio, false); send(res, 502, { ok: false }); }
 }
 async function serveStatic(req, res) {
   let p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
@@ -82,11 +84,21 @@ async function serveStatic(req, res) {
     const ext = path.extname(file).toLowerCase();
     const cache = ['.woff2', '.jpg', '.png', '.svg', '.webp'].includes(ext) ? 'public, max-age=2592000' : 'no-cache';
     res.writeHead(200, { 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': cache, 'X-Content-Type-Options': 'nosniff' });
-    res.end(await readFile(file));
+    const body = await readFile(file);
+    if (req.method === 'GET' && ext === '.html') countView(req, p);
+    res.end(body);
   } catch { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Not found'); }
 }
 if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
   http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    if (u.pathname === '/stats' || u.pathname === '/stats.json') {
+      const key = process.env.STATS_KEY || '', given = u.searchParams.get('key') || '';
+      const ok = key.length >= 16 && given.length === key.length && timingSafeEqual(Buffer.from(given), Buffer.from(key));
+      if (!ok) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Not found'); }
+      if (u.pathname === '/stats.json') return send(res, 200, snapshot());
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }); return res.end(statsPage());
+    }
     if (req.url === '/api/lead' && req.method === 'POST') return handleLead(req, res).catch(() => send(res, 500, { ok: false }));
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
     serveStatic(req, res);
