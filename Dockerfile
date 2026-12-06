@@ -1,5 +1,8 @@
-FROM nginx:alpine
-COPY . /usr/share/nginx/html
-RUN rm -f /usr/share/nginx/html/Dockerfile /usr/share/nginx/html/nginx.conf
-COPY nginx.conf /etc/nginx/conf.d/default.conf
-EXPOSE 80
+FROM node:22-alpine
+WORKDIR /app
+COPY server.mjs ./
+COPY public ./public
+ENV PORT=3000 STATIC_ROOT=/app/public
+EXPOSE 3000
+USER node
+CMD ["node", "server.mjs"]
