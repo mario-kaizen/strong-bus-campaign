@@ -11,22 +11,35 @@ const BOT = /bot|crawl|spider|slurp|preview|facebookexternalhit|headless|lightho
 export const STUDIOS = ['ashmore', 'burleigh', 'robina', 'southport', 'tweed-heads'];
 const NAMES = { ashmore: 'Ashmore', burleigh: 'Burleigh', robina: 'Robina', southport: 'Southport', 'tweed-heads': 'Tweed Heads' };
 
-let data = { days: {} };
-try { data = JSON.parse(readFileSync(FILE, 'utf8')); } catch {}
+// Counts are kept as changes since the last save, and each save adds them to what is on disk.
+// That way two containers running side by side during a redeploy never overwrite each other.
+let pending = { days: {} };
 const salt = randomBytes(16).toString('hex');
-let seenDay = '', seen = new Set(), dirty = false;
+let seenDay = '', seen = new Set(), timer = null;
 
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
 function day(d = today()) {
   if (d !== seenDay) { seenDay = d; seen = new Set(); }
-  return (data.days[d] ||= { pages: {}, leads: {} });
+  return (pending.days[d] ||= { pages: {}, leads: {} });
+}
+function readDisk() { try { return JSON.parse(readFileSync(FILE, 'utf8')); } catch { return { days: {} }; } }
+function merge(base, add) {
+  for (const [d, v] of Object.entries(add.days)) {
+    const b = (base.days[d] ||= { pages: {}, leads: {} });
+    for (const kind of ['pages', 'leads']) for (const [k, arr] of Object.entries(v[kind] || {})) {
+      const t = ((b[kind] ||= {})[k] ||= [0, 0]); t[0] += arr[0]; t[1] += arr[1];
+    }
+  }
+  return base;
 }
 function save() {
-  if (!dirty) return;
-  try { mkdirSync(path.dirname(FILE), { recursive: true }); writeFileSync(FILE + '.tmp', JSON.stringify(data)); renameSync(FILE + '.tmp', FILE); dirty = false; }
-  catch (e) { console.log(JSON.stringify({ event: 'stats_save_failed', error: e.message })); }
+  timer = null;
+  if (!Object.keys(pending.days).length) return;
+  const add = pending; pending = { days: {} };
+  try { mkdirSync(path.dirname(FILE), { recursive: true }); const tmp = `${FILE}.${process.pid}.${Date.now()}.tmp`; writeFileSync(tmp, JSON.stringify(merge(readDisk(), add))); renameSync(tmp, FILE); }
+  catch (e) { pending = merge(add, pending); console.log(JSON.stringify({ event: 'stats_save_failed', error: e.message })); }
 }
-setInterval(save, 30000).unref();
+const changed = () => { timer ||= setTimeout(save, 2000); };
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { save(); process.exit(0); });
 
 // Which pages count: the landing page and each studio's purchase and booking pages.
@@ -42,16 +55,17 @@ export function countView(req, pathname) {
   const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   const h = createHash('sha256').update(salt + seenDay + key + ip + ua).digest('base64url').slice(0, 16);
   row[0]++; if (!seen.has(h)) { seen.add(h); row[1]++; }
-  dirty = true;
+  changed();
 }
 export function countLead(studio, ok) {
   const d = day(), row = (d.leads[studio] ||= [0, 0]);
-  row[ok ? 0 : 1]++; dirty = true;
+  row[ok ? 0 : 1]++; changed();
 }
-export function snapshot() { return data; }
+export function snapshot() { return merge(readDisk(), JSON.parse(JSON.stringify(pending))); }
 
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 export function statsPage() {
+  const data = snapshot();
   const days = Object.keys(data.days).sort().reverse();
   const v = (d, k) => (data.days[d]?.pages[k] || [0, 0])[1];
   const l = (d, s) => (data.days[d]?.leads[s] || [0, 0])[0];
